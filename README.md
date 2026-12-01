@@ -85,29 +85,47 @@ e l'ESP32 si collega a `wss://mqtt.tuodominio.it`.
      mosquitto:
        image: eclipse-mosquitto:2
        restart: unless-stopped
+       environment:
+         # Variabili "magiche" di Coolify:
+         # - dominio del servizio, inoltrato alla porta 9001 del container (websocket)
+         - SERVICE_URL_MOSQUITTO_9001
+         # - password generate da Coolify, visibili in "Environment Variables"
+         - MQTT_USER_ESP32=oryan
+         - MQTT_PASS_ESP32=${SERVICE_PASSWORD_ORYAN}
+         - MQTT_USER_HA=homeassistant
+         - MQTT_PASS_HA=${SERVICE_PASSWORD_HOMEASSISTANT}
        volumes:
          - mosquitto-data:/mosquitto/data
-         - mosquitto-config:/mosquitto/config
+         - type: bind
+           source: ./mosquitto.conf
+           target: /mosquitto/config/mosquitto.conf
+           content: |
+             listener 1883
+             listener 9001
+             protocol websockets
+             allow_anonymous false
+             password_file /mosquitto/data/passwd
+             persistence true
+             persistence_location /mosquitto/data/
+       # Il file delle password si rigenera a ogni avvio dalle variabili qui sopra.
+       # "$$" = la variabile la legge la shell del container, non Compose.
        command: >
-         sh -c "test -f /mosquitto/config/passwd || touch /mosquitto/config/passwd;
-                chmod 0700 /mosquitto/config/passwd;
-                printf 'listener 1883\nlistener 9001\nprotocol websockets\nallow_anonymous false\npassword_file /mosquitto/config/passwd\npersistence true\npersistence_location /mosquitto/data/\n' > /mosquitto/config/mosquitto.conf;
+         sh -c "rm -f /mosquitto/data/passwd &&
+                mosquitto_passwd -c -b /mosquitto/data/passwd \"$$MQTT_USER_ESP32\" \"$$MQTT_PASS_ESP32\" &&
+                mosquitto_passwd -b /mosquitto/data/passwd \"$$MQTT_USER_HA\" \"$$MQTT_PASS_HA\" &&
+                chown mosquitto:mosquitto /mosquitto/data/passwd &&
+                chmod 0700 /mosquitto/data/passwd &&
                 exec mosquitto -c /mosquitto/config/mosquitto.conf"
    volumes:
      mosquitto-data:
-     mosquitto-config:
    ```
 
-3. Assegna al servizio il dominio `https://mqtt.tuodominio.it` sulla **porta 9001** del container (in Coolify si scrive di solito `https://mqtt.tuodominio.it:9001` nel campo dominio del servizio).
-   Non pubblicare la porta 1883 su Internet.
-4. Crea gli utenti dal terminale del container (in Coolify: *Terminal* del servizio):
-
-   ```sh
-   mosquitto_passwd -b /mosquitto/config/passwd oryan PASSWORD-ESP32
-   mosquitto_passwd -b /mosquitto/config/passwd homeassistant PASSWORD-HA
-   ```
-
-   poi riavvia il servizio.
+3. In *Domains* del servizio `mosquitto` metti `https://mqtt.tuodominio.it:9001`: il `:9001` è la porta del container,
+   il pubblico resta sulla 443. Se hai un dominio wildcard, Coolify ne propone già uno da `SERVICE_URL_MOSQUITTO_9001`.
+   Non aggiungere `ports:`: la 1883 non va pubblicata su Internet.
+4. *Deploy*. Nel log devono comparire `Opening ipv4 listen socket on port 9001` e `mosquitto version ... running`.
+5. Le password sono in *Environment Variables*: `SERVICE_PASSWORD_ORYAN` va in `secrets.yaml` (`mqtt_password`),
+   `SERVICE_PASSWORD_HOMEASSISTANT` serve per Home Assistant. Per cambiarle, modifica la variabile e rifai il deploy.
 
 > Hai già un broker MQTT, oppure preferisci MQTT con TLS diretto sulla porta 8883? Nel file `oryan.yaml`
 > togli `transport`, `port` e `ws_path` dal blocco `mqtt:` e lascia `tls: true`: userà la 8883.
