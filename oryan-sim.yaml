@@ -1,0 +1,55 @@
+# Simulatore del ponte per il PC (Docker o WSL): stesse entita' e stessa logica di oryan.yaml,
+# ma gira come programma Linux. Al posto del Bluetooth:
+#   - scrive ogni frame nel log e nel sensore "Ultimo frame";
+#   - se relay_host non e' vuoto, lo inoltra via UDP alla CLI ("python oryan_cli.py relay"),
+#     che lo scrive sul gateway vero con il Bluetooth del PC.
+# Home Assistant lo aggiunge con l'integrazione ESPHome (host "oryan-sim", porta 6053).
+
+substitutions:
+  name: oryan-sim
+  friendly_name: Pergola simulata
+  tempo_apertura: 20s
+  tempo_chiusura: 20s
+  relay_host: "host.docker.internal"   # "" = nessun inoltro, solo log
+  relay_port: "7777"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  includes:
+    - oryan.h
+    - oryan_sim.h
+
+host:
+
+logger:
+  level: DEBUG
+
+api:
+
+packages:
+  comune: !include oryan-common.yaml
+
+script:
+  - id: oryan_tx
+    mode: queued
+    max_runs: 40
+    parameters:
+      ch: int
+      cmd: int
+    then:
+      - lambda: |-
+          auto f = oryan::command((uint8_t) ch, (uint8_t) cmd);
+          bool sent = oryan_sim::relay(f, "${relay_host}", ${relay_port});
+          ESP_LOGI("oryan", "-> canale %d comando 0x%02X  %s%s", ch, cmd, oryan::hex(f).c_str(),
+                   sent ? "  (inoltrato)" : "");
+          char txt[64];
+          snprintf(txt, sizeof(txt), "ch%d 0x%02X %s", ch, cmd, oryan::hex(f).c_str());
+          id(ultimo_frame).publish_state(txt);
+      - delay: 150ms
+
+text_sensor:
+  - platform: template
+    id: ultimo_frame
+    name: "Ultimo frame"
+    icon: mdi:radio-tower

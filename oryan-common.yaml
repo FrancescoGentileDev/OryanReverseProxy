@@ -1,0 +1,171 @@
+# Entita' comuni al ponte ESP32 (oryan.yaml) e al simulatore per PC (oryan-sim.yaml).
+# Chi include questo file deve definire lo script "oryan_tx" (parametri ch, cmd) che trasmette i comandi.
+
+substitutions:
+  tempo_apertura: 20s
+  tempo_chiusura: 20s
+
+globals:
+  # Ultimo stato mandato alle luci. All'avvio si assume "spente" e non si trasmette nulla:
+  # riavviare il ponte non deve mai spegnere o accendere le luci.
+  - id: luce_level      # 0 = spenta, 1..100 = livello
+    type: int
+    initial_value: "0"
+  - id: rgb_on
+    type: bool
+    initial_value: "false"
+
+script:
+  # Colore o effetto RGB: se la RGB risulta spenta manda prima ON, poi il comando
+  - id: rgb_show
+    mode: queued
+    max_runs: 20
+    parameters:
+      cmd: int
+    then:
+      - lambda: |-
+          if (!id(rgb_on)) {
+            id(oryan_tx).execute(oryan::CH_RGB, oryan::CMD_ON);
+            id(rgb_on) = true;
+          }
+          id(oryan_tx).execute(oryan::CH_RGB, cmd);
+
+# ------------------------------------------------------------------- pergola
+
+cover:
+  - platform: time_based
+    id: pergola
+    name: "Pergola"
+    device_class: awning
+    assumed_state: true          # la radio e' a senso unico: la posizione e' stimata dai tempi
+    has_built_in_endstop: true   # a fine corsa ci pensano i finecorsa: nessuno STOP a 0% e 100%
+    open_action:
+      - script.execute: { id: oryan_tx, ch: 0, cmd: 0xD0 }
+    open_duration: ${tempo_apertura}
+    close_action:
+      - script.execute: { id: oryan_tx, ch: 0, cmd: 0xD1 }
+    close_duration: ${tempo_chiusura}
+    stop_action:
+      - script.execute: { id: oryan_tx, ch: 0, cmd: 0xD2 }
+
+# --------------------------------------------------------------------- luci
+
+output:
+  - platform: template
+    id: out_luce
+    type: float
+    write_action:
+      - lambda: |-
+          int level = state <= 0.0f ? 0 : (int) lroundf(state * 100.0f);
+          if (state > 0.0f && level < 1) level = 1;
+          if (level == id(luce_level)) return;          // niente da cambiare (anche all'avvio)
+          if (level == 0) {
+            id(oryan_tx).execute(oryan::CH_LUCE, oryan::CMD_OFF);
+          } else {
+            if (id(luce_level) <= 0) id(oryan_tx).execute(oryan::CH_LUCE, oryan::CMD_ON);
+            id(oryan_tx).execute(oryan::CH_LUCE, level);   // dimmer: il livello e' il comando
+          }
+          id(luce_level) = level;
+
+  - platform: template
+    id: out_rgb
+    type: binary
+    write_action:
+      - lambda: |-
+          if (state == id(rgb_on)) return;
+          id(oryan_tx).execute(oryan::CH_RGB, state ? oryan::CMD_ON : oryan::CMD_OFF);
+          id(rgb_on) = state;
+
+light:
+  - platform: monochromatic
+    id: luce
+    name: "Luce"
+    output: out_luce
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 0s   # ogni passo di una dissolvenza sarebbe un comando radio
+    gamma_correct: 1.0              # luminosita' di HA = percentuale del dimmer
+
+  - platform: binary
+    id: rgb
+    name: "Luce RGB"
+    output: out_rgb
+    restore_mode: ALWAYS_OFF
+    effects:
+      # scene generate dal ponte (un colore per passo)
+      - lambda:
+          name: "Natale"
+          update_interval: 1500ms
+          lambda: |-
+            static size_t i = 0;
+            if (initial_run) i = 0;
+            const auto &s = oryan::SCENE_NATALE;
+            id(rgb_show).execute(s[i++ % s.size()]);
+      - lambda:
+          name: "Fontana"
+          update_interval: 1200ms
+          lambda: |-
+            static size_t i = 0;
+            if (initial_run) i = 0;
+            const auto &s = oryan::SCENE_FONTANA;
+            id(rgb_show).execute(s[i++ % s.size()]);
+      - lambda:
+          name: "Tramonto"
+          update_interval: 3000ms
+          lambda: |-
+            static size_t i = 0;
+            if (initial_run) i = 0;
+            const auto &s = oryan::SCENE_TRAMONTO;
+            id(rgb_show).execute(s[i++ % s.size()]);
+      - lambda:
+          name: "Festa"
+          update_interval: 1000ms
+          lambda: |-
+            static uint8_t last = 0;
+            const auto &p = oryan::PARTY;
+            uint8_t c;
+            do { c = p[random_uint32() % p.size()]; } while (c == last);
+            last = c;
+            id(rgb_show).execute(c);
+      # effetti gia' presenti nel ricevitore: basta mandarli una volta
+      - lambda:
+          name: "Colori (ricevitore)"
+          update_interval: 24h
+          lambda: |-
+            if (initial_run) id(rgb_show).execute(oryan::FX_COLORS);
+      - lambda:
+          name: "Flash (ricevitore)"
+          update_interval: 24h
+          lambda: |-
+            if (initial_run) id(rgb_show).execute(oryan::FX_FLASH);
+      - lambda:
+          name: "Strobo (ricevitore)"
+          update_interval: 24h
+          lambda: |-
+            if (initial_run) id(rgb_show).execute(oryan::FX_STROBE);
+      - lambda:
+          name: "Fade (ricevitore)"
+          update_interval: 24h
+          lambda: |-
+            if (initial_run) id(rgb_show).execute(oryan::FX_FADE);
+      - lambda:
+          name: "Smooth (ricevitore)"
+          update_interval: 24h
+          lambda: |-
+            if (initial_run) id(rgb_show).execute(oryan::FX_SMOOTH);
+
+select:
+  # Colori fissi del ricevitore RGB (scegliendone uno si ferma l'eventuale scena)
+  - platform: template
+    id: rgb_colore
+    name: "Colore RGB"
+    icon: mdi:palette
+    optimistic: true
+    options: [Bianco, Rosso, Giallo, Ciano, Rosa, Verde, Blu, Arancione, Viola]
+    initial_option: Bianco
+    set_action:
+      - script.execute:
+          id: rgb_show
+          cmd: !lambda return oryan::color_by_name(x);
+      - light.turn_on:        # aggiorna lo stato in HA e ferma l'eventuale scena
+          id: rgb
+          effect: "None"

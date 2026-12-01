@@ -1,0 +1,8 @@
+# Simulatore del ponte Oryan: compila oryan-sim.yaml come programma Linux e lo avvia.
+FROM python:3.13-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential \
+ && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir esphome==2026.11.0
+WORKDIR /config
+CMD ["sh", "-c", "esphome compile oryan-sim.yaml && exec .esphome/build/oryan-sim/.pioenvs/oryan-sim/program"]

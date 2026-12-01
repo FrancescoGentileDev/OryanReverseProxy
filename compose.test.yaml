@@ -1,0 +1,28 @@
+# Prova sul PC, senza ESP32:  docker compose -f compose.test.yaml up --build
+#  - oryan-sim:      il firmware compilato per Linux (stesse entita' dell'ESP32)
+#  - homeassistant:  un Home Assistant di prova su http://localhost:8123
+# Per comandare la pergola vera, sul PC (fuori da Docker) avvia anche:
+#     python oryan_cli.py relay            (aggiungi --motori per inoltrare apri/chiudi)
+services:
+  oryan-sim:
+    build:
+      context: .
+      dockerfile: Dockerfile.sim
+    volumes:
+      - .:/config
+      - esphome-build:/config/.esphome     # build fuori dalla cartella di Windows: piu' veloce
+    extra_hosts:
+      - "host.docker.internal:host-gateway"  # serve su Linux; Docker Desktop lo ha gia'
+    restart: unless-stopped
+
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    volumes:
+      - ha-test-config:/config
+    ports:
+      - "8123:8123"
+    restart: unless-stopped
+
+volumes:
+  esphome-build:
+  ha-test-config:

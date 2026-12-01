@@ -1,0 +1,208 @@
+# Ponte ESP32 per il gateway BLE Oryan.5180 (pergola Master Motion) -> Home Assistant via MQTT
+#
+# L'ESP32 sta vicino alla pergola, si collega in Bluetooth al gateway e in uscita al broker MQTT
+# (sulla VPS). Home Assistant trova le entita' da solo tramite MQTT discovery.
+#
+# Prima di compilare: copia secrets.yaml.example in secrets.yaml e compilalo,
+# poi controlla le sostituzioni qui sotto (indirizzo del gateway e tempi di corsa).
+
+substitutions:
+  name: oryan-bridge
+  friendly_name: Pergola
+  # Nome con cui il gateway si annuncia e indirizzo visto dalla CLI ("Trovato Oryan.5180 [...]").
+  # Se l'indirizzo cambia, il firmware lo aggiorna da solo riconoscendo il nome.
+  oryan_name: "Oryan.5180"
+  oryan_mac: "63:A1:20:02:06:4B"
+  # Tempi di corsa completa misurati con "calibra" nella CLI (file oryan_pergola.json)
+  tempo_apertura: 20s
+  tempo_chiusura: 20s
+  # Dopo quanti ms senza traffico mandare la lettura orologio che tiene viva la connessione
+  keepalive_ms: "4000"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  includes:
+    - oryan.h
+
+esp32:
+  board: esp32dev          # ESP32 classico (es. DevKit V1 / WROOM-32). Per S3: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf          # BLE + TLS insieme stanno meglio in memoria con ESP-IDF
+
+logger:
+  level: DEBUG
+  logs:
+    esp32_ble_tracker: INFO   # niente spam degli annunci BLE altrui
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:                       # se il Wi-Fi non va, l'ESP32 apre questa rete: collegati e reinserisci il Wi-Fi
+    ssid: "Oryan Bridge"
+    password: !secret fallback_password
+
+captive_portal:
+
+# pergola, luci, scene e selezione colore (condivisi con il simulatore)
+packages:
+  comune: !include oryan-common.yaml
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+mqtt:
+  broker: !secret mqtt_broker
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  # MQTT dentro HTTPS (websocket) attraverso il proxy di Coolify: certificato gestito da Coolify,
+  # verificato con l'elenco di CA integrato nell'ESP32 (Let's Encrypt incluso).
+  # Per MQTT con TLS diretto sulla 8883 togli transport, port e ws_path e lascia tls: true.
+  transport: wss
+  port: 443
+  ws_path: /mqtt
+  tls: true
+  discovery: true
+  discovery_prefix: homeassistant
+  topic_prefix: oryan-bridge
+
+# -------------------------------------------------------------------- Bluetooth
+
+esp32_ble_tracker:
+  on_ble_advertise:
+    - then:
+        - lambda: |-
+            // Il gateway puo' cambiare indirizzo: se lo rivediamo con un indirizzo nuovo
+            // mentre non siamo connessi, aggiorniamo il client.
+            if (x.get_name() != "${oryan_name}") return;
+            if (id(gw_connected).state) return;
+            if (x.address_uint64() != id(gateway).get_address()) {
+              ESP_LOGW("oryan", "Gateway visto con un indirizzo nuovo: %012llX",
+                       (unsigned long long) x.address_uint64());
+              id(gateway).set_address(x.address_uint64());
+            }
+
+ble_client:
+  - id: gateway
+    mac_address: ${oryan_mac}
+    auto_connect: true
+    on_connect:
+      then:
+        - binary_sensor.template.publish:
+            id: gw_connected
+            state: true
+        - delay: 500ms
+        # le tre richieste che l'app manda a ogni connessione: orologio, password, hub
+        - script.execute: { id: oryan_raw, op: 0x12 }
+        - script.execute: { id: oryan_raw, op: 0x04 }
+        - script.execute: { id: oryan_raw, op: 0x62 }
+    on_disconnect:
+      then:
+        - binary_sensor.template.publish:
+            id: gw_connected
+            state: false
+
+globals:
+  - id: last_tx
+    type: uint32_t
+    initial_value: "0"
+
+script:
+  # Unica via di trasmissione per i comandi: in coda, cosi' i frame non si sovrappongono.
+  - id: oryan_tx
+    mode: queued
+    max_runs: 40
+    parameters:
+      ch: int
+      cmd: int
+    then:
+      - ble_client.ble_write:
+          id: gateway
+          service_uuid: FFE0
+          characteristic_uuid: FFE9
+          value: !lambda |-
+            auto f = oryan::command((uint8_t) ch, (uint8_t) cmd);
+            ESP_LOGI("oryan", "-> canale %d comando 0x%02X  %s", ch, cmd, oryan::hex(f).c_str());
+            id(last_tx) = millis();
+            return f;
+      - delay: 150ms
+
+  # Richieste senza argomenti (inizializzazione e keep-alive)
+  - id: oryan_raw
+    mode: queued
+    max_runs: 10
+    parameters:
+      op: int
+    then:
+      - ble_client.ble_write:
+          id: gateway
+          service_uuid: FFE0
+          characteristic_uuid: FFE9
+          value: !lambda |-
+            id(last_tx) = millis();
+            return oryan::build_frame((uint8_t) op, {});
+      - delay: 300ms
+
+interval:
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(gw_connected).state && (millis() - id(last_tx) > ${keepalive_ms});
+          then:
+            - script.execute: { id: oryan_raw, op: 0x12 }
+
+# ------------------------------------------------------------- diagnostica
+
+binary_sensor:
+  - platform: template
+    id: gw_connected
+    name: "Gateway connesso"
+    device_class: connectivity
+    entity_category: diagnostic
+
+sensor:
+  # Notifiche del gateway (FFE4): attivarle serve, il contenuto finisce nel log
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: gateway
+    id: gw_reply
+    internal: true
+    service_uuid: FFE0
+    characteristic_uuid: FFE4
+    notify: true
+    update_interval: never
+    lambda: |-
+      uint8_t op = 0;
+      std::vector<uint8_t> args;
+      bool ok = oryan::parse_frame(x, op, args);
+      if (op != oryan::OP_CLOCK_REPLY) {
+        ESP_LOGI("oryan", "<- op 0x%02X checksum %s  %s", op, ok ? "ok" : "NO", oryan::hex(x).c_str());
+      }
+      return (float) op;
+
+  - platform: ble_client
+    type: rssi
+    ble_client_id: gateway
+    name: "Segnale gateway"
+    entity_category: diagnostic
+    update_interval: 60s
+
+  - platform: wifi_signal
+    name: "Segnale Wi-Fi"
+    entity_category: diagnostic
+    update_interval: 60s
+
+switch:
+  # Spegnilo per liberare il gateway e usare l'app dal telefono (accetta una sola connessione)
+  - platform: ble_client
+    ble_client_id: gateway
+    name: "Collegamento al gateway"
+    icon: mdi:bluetooth-connect
+
+button:
+  - platform: restart
+    name: "Riavvia ponte"
+    entity_category: diagnostic
